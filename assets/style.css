@@ -42,6 +42,9 @@
   --status-good: #0ca30c;
   --status-warning: #fab219;
   --status-serious: #ec835a;
+  /* 「請購中」是當字用的,不是當底色。--status-serious 在白底上只有 2.46:1,
+     所以文字另外給一個夠深的版本;深色模式底下原色就夠亮,直接沿用。 */
+  --ordered-ink: #a9531d;
   /* 卡關統計砥的淡底 */
   --serious-wash: color-mix(in srgb, var(--status-serious) 8%, transparent);
   --status-critical: #d03b3b;
@@ -80,6 +83,7 @@
     --good-track: #123d12;
     --critical-track: #4a1c1c;
     --warning-track: #4a3a10;
+    --ordered-ink: var(--status-serious);
     --shadow: none;
   }
 }
@@ -111,6 +115,7 @@
     --good-track: #123d12;
     --critical-track: #4a1c1c;
     --warning-track: #4a3a10;
+    --ordered-ink: var(--status-serious);
     --shadow: none;
 }
 
@@ -989,11 +994,166 @@ textarea { resize: vertical; }
 .icon-btn:disabled { opacity: .35; cursor: default; }
 .icon-danger:hover:not(:disabled) { border-color: var(--status-critical); color: var(--status-critical); }
 
+/* ---------- 經費 ---------- */
+
+/* 卡片上的經費條。填滿的部分分兩段:已核銷實心、請購中斜線 ——
+   兩段都是已經出去的錢,但一段結了、一段還卡在主計那裡。 */
+.money-bar { margin-top: 10px; }
+.money-track {
+  height: 8px; border-radius: 99px; overflow: hidden;
+  background: var(--track);
+  display: flex;
+}
+.money-cleared { background: var(--accent); }
+.money-ordered {
+  /* 斜線:不必多一個顏色就分得出「還沒核銷」 */
+  background: repeating-linear-gradient(135deg,
+    var(--accent) 0 4px, color-mix(in srgb, var(--accent) 35%, transparent) 4px 8px);
+}
+.money-bar.is-over .money-cleared { background: var(--status-critical); }
+.money-bar.is-over .money-ordered {
+  background: repeating-linear-gradient(135deg,
+    var(--status-critical) 0 4px, color-mix(in srgb, var(--status-critical) 35%, transparent) 4px 8px);
+}
+
+.money-figs {
+  display: flex; flex-wrap: wrap; gap: 4px 14px;
+  margin-top: 6px; font-size: .82rem; color: var(--text-secondary);
+}
+.money-figs b { color: var(--text-primary); }
+.fig-cleared b { color: var(--accent-strong); }
+.fig-ordered { color: var(--text-muted); }
+.fig-left b { color: var(--status-good); }
+.fig-bad, .fig-bad b { color: var(--status-critical); font-weight: 600; }
+.money-bar.no-total {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px;
+}
+
+/* 超支、某個細項爆掉、剩餘款沒繳 */
+.money-alerts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.money-alert {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: .8rem; padding: 3px 9px; border-radius: 99px;
+}
+.money-alert.bad { background: var(--critical-track); color: var(--text-primary); font-weight: 600; }
+.money-alert.warn { background: var(--warning-track); color: var(--text-primary); }
+
+/* 展開後的經費區 */
+.money { margin-top: 12px; }
+.money-table {
+  width: 100%; border-collapse: collapse;
+  font-size: .86rem; margin-top: 8px;
+}
+.money-table th, .money-table td {
+  padding: 7px 9px; text-align: left;
+  border-bottom: 1px solid var(--hairline);
+  vertical-align: top;
+}
+.money-table th {
+  font-size: .76rem; font-weight: 600; letter-spacing: .04em;
+  color: var(--text-muted); white-space: nowrap;
+}
+.money-table .r { text-align: right; }
+.money-table .nowrap { white-space: nowrap; }
+.money-table tr.row-over td { background: color-mix(in srgb, var(--status-critical) 7%, transparent); }
+.money-table select { margin: 0; padding: 3px 6px; font-size: .8rem; }
+.money-table .block { display: block; }
+
+/* 「不可勻支」「沒掛細項」那種小標 */
+.tag-mini {
+  display: inline-block; margin-left: 6px;
+  font-size: .7rem; padding: 1px 6px; border-radius: 99px;
+  background: var(--track); color: var(--text-muted); white-space: nowrap;
+}
+.tag-mini.warn { background: var(--warning-track); color: var(--text-primary); }
+
+/* 勻支造成的增減,接在可用預算後面 */
+.money-adj { font-size: .74rem; margin-left: 4px; }
+.money-adj.up { color: var(--status-good); }
+.money-adj.down { color: var(--ordered-ink); }
+
+.money-tools {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin-top: 10px;
+}
+.btn-fix {
+  margin-left: 8px; padding: 1px 8px; font-size: .74rem;
+  border-color: var(--status-critical); color: var(--status-critical);
+}
+
+/* 唯讀的人看到的狀態標籤(主任看同處室的帳) */
+.exp-tag { font-size: .78rem; color: var(--text-secondary); white-space: nowrap; }
+.exp-status.st-cleared, .exp-tag.st-cleared { color: var(--accent-strong); }
+.exp-status.st-ordered, .exp-tag.st-ordered { color: var(--ordered-ink); }
+.exp-status.st-planned, .exp-tag.st-planned { color: var(--text-secondary); }
+
+/* 「展開明細」和「經費記帳」並排 */
+/* 手機:流水帳六個欄位排不進 390px,整頁會變成可以左右拖。
+   與其讓表格自己橫捲(在手機上很難對到欄位),不如把每一筆攤成一小塊。 */
+@media (max-width: 560px) {
+  .money-table.ledger thead { display: none; }
+  .money-table.ledger tr {
+    display: grid;
+    /* 上排:摘要跨三欄 + 金額靠右。下排:日期、細項、狀態、修改刪除。 */
+    grid-template-columns: auto auto 1fr auto;
+    grid-template-areas:
+      "title title title  amount"
+      "date  item  status tools";
+    gap: 3px 8px;
+    padding: 9px 0;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .money-table.ledger td { border: 0; padding: 0; }
+  .money-table.ledger .c-title { grid-area: title; font-weight: 600; }
+  .money-table.ledger .c-amt { grid-area: amount; font-weight: 600; align-self: start; }
+  .money-table.ledger .c-date { grid-area: date; color: var(--text-muted); font-size: .78rem; align-self: center; }
+  .money-table.ledger .c-item { grid-area: item; color: var(--text-muted); font-size: .78rem; align-self: center; }
+  .money-table.ledger .c-st { grid-area: status; }
+  .money-table.ledger .c-tools { grid-area: tools; }
+
+  /* 細項對照表欄位少、內容是短數字,留著表格比較好對 —— 只把左右內距縮一點 */
+  .money-table.items th, .money-table.items td { padding: 7px 4px; }
+}
+
+/* 「展開明細」和「經費記帳」並排。兩顆都是文字鈕,中間放一條細線分開,
+   不然兩串字擠在一起會看成一句話。 */
+.toggle-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; }
+.toggle-row .toggle-steps + .toggle-steps {
+  padding-left: 16px; border-left: 1px solid var(--hairline);
+}
+
 .status-line {
   font-size: .88rem; padding: 8px 12px; border-radius: 8px; margin: 12px 0 0;
 }
 .status-critical { background: var(--critical-track); color: var(--text-primary); }
 .status-info { background: var(--accent-wash); color: var(--text-secondary); }
+.status-ok { background: var(--good-track); color: var(--text-primary); }
+
+/* 「概算要分細項」那個勾勾 */
+.chk-line {
+  display: flex; align-items: center; gap: 7px;
+  cursor: pointer; font-weight: 600;
+}
+.chk-line input { width: auto; margin: 0; accent-color: var(--accent); }
+
+/* 概算細項的編輯列。欄位比步驟少,所以不必拆兩列 */
+.budget-editor { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.budget-edit {
+  display: grid; gap: 6px; align-items: center;
+  grid-template-columns: minmax(130px, 1fr) 120px auto auto;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--hairline);
+}
+.budget-edit input, .budget-edit select { margin: 0; }
+.budget-edit input[data-k="amount"] { text-align: right; }
+
+/* 「這一項可不可以勻支到別項」 */
+.flex-doc {
+  display: flex; align-items: center; gap: 4px;
+  font-size: .78rem; color: var(--text-secondary);
+  white-space: nowrap; cursor: pointer;
+}
+.flex-doc input { width: auto; margin: 0; accent-color: var(--accent); }
 
 @media (max-width: 720px) {
   .grid-2 { grid-template-columns: 1fr; }
@@ -1005,6 +1165,17 @@ textarea { resize: vertical; }
       "status same   recv  .     tools"
       "note   note   note  note  note";
   }
+  /* 手機上細項名稱自己占一列,金額和勾勾排第二列 */
+  .budget-edit {
+    grid-template-columns: 1fr auto auto;
+    grid-template-areas:
+      "name   name name"
+      "amount flex tools";
+  }
+  .budget-edit > input[data-k="name"] { grid-area: name; }
+  .budget-edit > input[data-k="amount"] { grid-area: amount; }
+  .budget-edit > .flex-doc { grid-area: flex; }
+  .budget-edit > .row-tools { grid-area: tools; }
   .step-row { flex-wrap: wrap; }
   .step-controls { width: 100%; padding-left: 1.2em; }
   .step-controls select { flex: 1; min-width: 0; }

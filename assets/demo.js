@@ -69,6 +69,31 @@ export const DEMO_PLANS = [
       { date: shift(-88), from: "教務處", to: "校長室", step: "計畫書撰寫", stage: "plan", note: "" },
       { date: shift(-84), from: "校長室", to: "彰化縣政府教育處", step: "計畫書撰寫", stage: "plan", note: "核備" },
       { date: shift(-70), from: "彰化縣政府教育處", to: "承辦人手上", step: "上級核定函收文", stage: "approve", note: "核定函到" }
+    ],
+    // 概算分了細項,而且鐘點費不得流用 —— 補助計畫最常見的樣子
+    budgetItems: [
+      { id: "b1", name: "鐘點費", amount: 96000, flexible: false },
+      { id: "b2", name: "業務費", amount: 24000, flexible: true },
+      { id: "b3", name: "雜支", amount: 8000, flexible: true }
+    ],
+    transfers: [
+      { id: "t1", date: shift(-30), from: "b3", to: "b2", amount: 3000, reason: "教材印製量超出概算" }
+    ],
+    expenses: [
+      { id: "e1", date: shift(-60), title: "教學支援人員鐘點費(第一期)", amount: 72000,
+        item: "b1", status: "cleared", note: "" },
+      { id: "e2", date: shift(-16), title: "教學支援人員鐘點費(第二期)", amount: 24000,
+        item: "b1", status: "ordered", note: "缺一張講師領據" },
+      { id: "e3", date: shift(-52), title: "本土語文教材印製", amount: 12000,
+        item: "b2", status: "cleared", note: "" },
+      { id: "e4", date: shift(-33), title: "講師交通費", amount: 8400,
+        item: "b2", status: "cleared", note: "" },
+      { id: "e5", date: shift(-11), title: "成果展布置材料", amount: 7000,
+        item: "b2", status: "ordered", note: "請購單 115-0421" },
+      { id: "e6", date: shift(-44), title: "郵資與影印", amount: 900,
+        item: "b3", status: "cleared", note: "" },
+      { id: "e7", date: shift(4), title: "成果報告印製", amount: 3000,
+        item: "b3", status: "planned", note: "還沒請購,先估一個數字" }
     ]
   },
   {
@@ -93,6 +118,13 @@ export const DEMO_PLANS = [
       { date: shift(-36), from: "承辦人手上", to: "總務處", step: "計畫書撰寫", stage: "plan", note: "" },
       { date: shift(-30), from: "總務處", to: "校長室", step: "簽陳校長核可", stage: "plan", note: "" },
       { date: shift(-22), from: "校長室", to: "彰化縣政府教育處", step: "核定/公告周知", stage: "approve", note: "掛號寄出" }
+    ],
+    // 這個計畫的概算只寫了總額,沒分細項 —— 記帳一樣算得出還剩多少
+    expenses: [
+      { id: "e1", date: shift(-26), title: "消防安全設備定期檢修(委外)", amount: 38000,
+        item: "", status: "cleared", note: "" },
+      { id: "e2", date: shift(-6), title: "滅火器換藥 12 支", amount: 5000,
+        item: "", status: "ordered", note: "請購單 115-0388" }
     ]
   },
   {

@@ -177,6 +177,81 @@ console.log("\n【排序】");
   ok("逾期排最前面、記事排後面", 種類(r) === "overdue,due,note", 種類(r));
 }
 
+console.log("\n【經費提醒】");
+{
+  const 超支 = 計畫({
+    budget: 100000,
+    expenses: [{ id: "e1", date: TODAY, title: "設備", amount: 120000, status: "cleared", item: "" }]
+  });
+  const r = remindersFor({ member: 我, plans: [超支], today: TODAY });
+  const m = r.find((i) => i.kind === "money");
+  ok("超支會提醒", !!m, 種類(r));
+  ok("講得出超出多少", m && m.detail.includes("20,000"), m?.detail);
+
+  // 逾期的計畫一樣要講錢 —— 逾期那個 return 不能把經費一起吃掉
+  const 又逾期又超支 = 計畫({
+    endDate: addDaysLocal(TODAY, -30),
+    budget: 100000,
+    expenses: [{ id: "e1", date: TODAY, title: "設備", amount: 120000, status: "cleared", item: "" }]
+  });
+  const r2 = remindersFor({ member: 我, plans: [又逾期又超支], today: TODAY });
+  ok("逾期也不會蓋掉超支", 種類(r2).includes("money") && 種類(r2).includes("overdue"), 種類(r2));
+  ok("逾期排在超支前面", 種類(r2) === "overdue,money", 種類(r2));
+
+  // 一個計畫只講最嚴重的一件,通知不要被同一個計畫的錢塞滿
+  const 多重 = 計畫({
+    budget: 100000,
+    budgetItems: [
+      { id: "b1", name: "業務費", amount: 50000, flexible: true },
+      { id: "b2", name: "設備費", amount: 50000, flexible: true }
+    ],
+    expenses: [
+      { id: "e1", date: TODAY, title: "甲", amount: 70000, status: "cleared", item: "b1" },
+      { id: "e2", date: TODAY, title: "乙", amount: 60000, status: "cleared", item: "b2" }
+    ]
+  });
+  const 錢的件數 = remindersFor({ member: 我, plans: [多重], today: TODAY })
+    .filter((i) => i.kind === "money").length;
+  ok("一個計畫只出現一則經費提醒", 錢的件數 === 1, `${錢的件數} 則`);
+
+  // 「含預計會超過」只在卡片上看,不推到手機
+  const 只是預計 = 計畫({
+    budget: 100000,
+    expenses: [
+      { id: "e1", date: TODAY, title: "已核銷", amount: 90000, status: "cleared", item: "" },
+      { id: "e2", date: TODAY, title: "還沒送件", amount: 30000, status: "planned", item: "" }
+    ]
+  });
+  ok("預估會超支不推通知",
+    !remindersFor({ member: 我, plans: [只是預計], today: TODAY }).some((i) => i.kind === "money"),
+    種類(remindersFor({ member: 我, plans: [只是預計], today: TODAY })));
+
+  // 沒經費的計畫完全不該被經費提醒打擾
+  ok("沒經費的計畫不提錢",
+    !remindersFor({ member: 我, plans: [計畫()], today: TODAY }).some((i) => i.kind === "money"));
+
+  // 別人的計畫超支不該推到我手機上
+  const 別人的 = 計畫({
+    ownerEmail: 別處室.email, budget: 100000,
+    expenses: [{ id: "e1", date: TODAY, title: "設備", amount: 120000, status: "cleared", item: "" }]
+  });
+  ok("別人的帳不會推給我",
+    !remindersFor({ member: 我, plans: [別人的], today: TODAY }).some((i) => i.kind === "money"));
+
+  // 標題:沒有逾期的時候,超支要當重點講出來
+  const n = notificationFor([
+    { kind: "money", title: "甲計畫", detail: "已支出超過核定 20,000 元", money: "over" },
+    { kind: "due", title: "乙計畫", detail: "2 天後要送結算" }
+  ]);
+  ok("標題點出經費超支", n.title.includes("1 件經費超支"), n.title);
+
+  // 剩餘款不算「超支」,不要嚇人
+  const n2 = notificationFor([
+    { kind: "money", title: "甲計畫", detail: "結算期限已過,剩餘款 30,000 元尚未處理", money: "leftover" }
+  ]);
+  ok("剩餘款不講成超支", !n2.title.includes("超支"), n2.title);
+}
+
 /** 測試自己的日期加減,不依賴被測程式 */
 function addDaysLocal(ymd, n) {
   const d = new Date(ymd + "T00:00:00");

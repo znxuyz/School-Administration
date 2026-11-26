@@ -4,7 +4,7 @@
   "type": "module",
   "description": "網頁本身不需要建置,這份 package.json 只是給每日提醒的排程程式用的",
   "scripts": {
-    "test": "node test/reminders.test.mjs",
+    "test": "node test/reminders.test.mjs && node test/deliveries.test.mjs && node test/budget.test.mjs",
     "check": "node test/check.mjs",
     "vapid": "node tools/make-vapid.mjs",
     "send-reminders": "node tools/send-reminders.mjs"

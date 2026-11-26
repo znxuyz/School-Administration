@@ -6,7 +6,7 @@
 <title>行政工作進度追蹤系統</title>
 <!-- ?v= 是版本標記。改版請執行 ./bump.sh,它會一次更新所有地方的號碼;
      漏改的話瀏覽器會繼續用快取裡的舊檔案 -->
-<link rel="stylesheet" href="assets/style.css?v=59">
+<link rel="stylesheet" href="assets/style.css?v=60">
 
 <!-- 加到手機主畫面用 -->
 <link rel="manifest" href="manifest.webmanifest">
@@ -355,12 +355,41 @@
       <label class="field">
         <span>核定經費(元)</span>
         <input name="budget" type="number" min="0" step="1" placeholder="沒有經費可留空">
+        <small class="hint">核定函上的總額。之後記帳都對照這個數字算餘額。</small>
       </label>
       <label class="field">
         <span>重複週期</span>
         <select name="recurring"></select>
         <small class="hint">消防申報、課程計畫這類定期要辦的,結案後系統會提醒你辦下一次。</small>
       </label>
+    </div>
+
+    <!-- 概算細項。只寫總額也可以,這一段整個留空就好。 -->
+    <div class="field" id="budget-field">
+      <label class="chk-line">
+        <input type="checkbox" id="budget-split">
+        <span>概算要分細項(人事費、業務費、設備費…)</span>
+      </label>
+      <small class="hint">
+        只想記總額的話不用勾 —— 記帳一樣算得出還剩多少。
+        分了細項才看得出來是哪一項快用完、哪一項可以勻支過去。
+      </small>
+
+      <div id="budget-box" hidden>
+        <div class="steps-head">
+          <h4>經費概算細項</h4>
+          <button type="button" id="btn-fill-budget" class="btn btn-sm"
+                  title="把核定經費那一格填成下面各細項的合計">核定填入合計</button>
+          <button type="button" id="btn-add-budget-item" class="btn btn-sm">＋ 新增細項</button>
+        </div>
+        <p class="muted small">
+          <strong>「可勻支」</strong>是指這一項的錢可以搬去別項用。核定函通常會寫哪些科目不得流用 ——
+          沒勾的那些,系統既不會讓它被勻走,也不會讓別項勻進來。
+          原核定金額永遠保留著,勻支只會另外記一筆紀錄,查得到原始數字。
+        </p>
+        <div id="budget-editor" class="budget-editor"></div>
+        <p id="budget-total" class="status-line" hidden></p>
+      </div>
     </div>
 
     <label class="field">
@@ -435,6 +464,96 @@
   </form>
 </dialog>
 
+<!-- 記一筆支出 -->
+<dialog id="dlg-expense" class="dlg dlg-narrow">
+  <form id="form-expense" method="dialog">
+    <h3 id="dlg-expense-title">記一筆支出</h3>
+    <p class="muted small" id="exp-plan-name"></p>
+
+    <div class="grid-2">
+      <label class="field">
+        <span>日期 <b class="req">*</b></span>
+        <input name="date" type="date" required>
+      </label>
+      <label class="field">
+        <span>金額(元) <b class="req">*</b></span>
+        <input name="amount" type="number" min="1" step="1" required placeholder="例:12000">
+      </label>
+    </div>
+
+    <label class="field">
+      <span>摘要 <b class="req">*</b></span>
+      <input name="title" required maxlength="60" placeholder="例:學生平安保險費、投影機一台">
+    </label>
+
+    <label class="field" id="exp-item-field">
+      <span>記在哪個概算細項</span>
+      <select name="item"></select>
+      <small class="hint" id="exp-item-hint"></small>
+    </label>
+
+    <label class="field">
+      <span>狀態 <b class="req">*</b></span>
+      <select name="status" id="exp-status"></select>
+      <small class="hint" id="exp-status-hint"></small>
+    </label>
+
+    <label class="field">
+      <span>備註</span>
+      <input name="note" maxlength="60" placeholder="選填,例:請購單 115-0421">
+    </label>
+
+    <p id="exp-error" class="status-line status-critical" hidden></p>
+    <div class="dlg-actions">
+      <button type="button" id="btn-exp-cancel" class="btn">取消</button>
+      <button type="submit" class="btn btn-primary" id="btn-exp-submit">記下來</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 勻支 -->
+<dialog id="dlg-transfer" class="dlg dlg-narrow">
+  <form id="form-transfer" method="dialog">
+    <h3>勻支</h3>
+    <p class="muted small">
+      把某個細項的錢搬去另一個細項用。<strong>原核定金額不會被改掉</strong> ——
+      這裡只會另外記一筆紀錄,之後查得到核定函上的原始數字。
+      只有兩邊都勾了「可勻支」的細項才出現在下面的清單裡。
+    </p>
+
+    <div class="grid-2">
+      <label class="field">
+        <span>從哪一項勻出 <b class="req">*</b></span>
+        <select name="from" id="tr-from" required></select>
+        <small class="hint" id="tr-from-hint"></small>
+      </label>
+      <label class="field">
+        <span>勻到哪一項 <b class="req">*</b></span>
+        <select name="to" id="tr-to" required></select>
+      </label>
+      <label class="field">
+        <span>金額(元) <b class="req">*</b></span>
+        <input name="amount" type="number" min="1" step="1" required>
+      </label>
+      <label class="field">
+        <span>日期 <b class="req">*</b></span>
+        <input name="date" type="date" required>
+      </label>
+    </div>
+
+    <label class="field">
+      <span>事由</span>
+      <input name="reason" maxlength="60" placeholder="選填,例:投影機報價高於概算">
+    </label>
+
+    <p id="tr-error" class="status-line status-critical" hidden></p>
+    <div class="dlg-actions">
+      <button type="button" id="btn-tr-cancel" class="btn">取消</button>
+      <button type="submit" class="btn btn-primary">記下勻支</button>
+    </div>
+  </form>
+</dialog>
+
 <!-- 成員編輯 -->
 <dialog id="dlg-member" class="dlg dlg-narrow">
   <form id="form-member" method="dialog">
@@ -477,6 +596,6 @@
 <!-- 常用步驟名稱清單(由 config.js 產生) -->
 <div id="datalists" hidden></div>
 
-<script type="module" src="assets/app.js?v=59"></script>
+<script type="module" src="assets/app.js?v=60"></script>
 </body>
 </html>

@@ -10,7 +10,8 @@
 
 import {
   STAGES, STAGE_IDS, STALE_DAYS, STUCK_DAYS, SETTLEMENT_GRACE_DAYS,
-  DEFAULT_UNIT, PENDING_UNIT, INCOMING_TITLES
+  DEFAULT_UNIT, PENDING_UNIT, INCOMING_TITLES,
+  EXPENSE_STATUS_IDS, EXPENSE_STATUS_DEFAULT, COMMITTED_STATUSES, TRANSFER_WARN_PCT
 } from "./config.js";
 
 /* ---------------- 日期 ---------------- */
@@ -200,6 +201,243 @@ export function documentsOut(plan, today = todayStr()) {
     days: v.days,
     stuck: v.days !== null && v.days >= STUCK_DAYS
   }));
+}
+
+/* ---------------- 經費記帳 ---------------- */
+
+/**
+ * 金額一律當整數元處理。
+ * 資料庫裡可能存到字串(舊資料、或表單沒轉型),這裡統一收斂,
+ * 算不出數字的就當 0 —— 記帳的加總絕對不能冒出 NaN 傳染整張卡片。
+ */
+const money0 = (v) => {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) ? n : 0;
+};
+
+/**
+ * 千分位。自己寫而不用 toLocaleString,是因為這些字串也會進手機通知 ——
+ * 雲端那支排程程式跑在 GitHub Actions 的機器上,語系和時區都不是台灣,
+ * 靠 Intl 的話畫面和通知可能長得不一樣。
+ */
+export const groupDigits = (n) => {
+  const s = String(Math.abs(money0(n))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return money0(n) < 0 ? `-${s}` : s;
+};
+
+export const budgetOf = (plan) => Math.max(0, money0(plan.budget));
+
+/** 概算細項。沒有這個欄位 = 只寫了總額,不分項 */
+export const budgetItemsOf = (plan) =>
+  (Array.isArray(plan.budgetItems) ? plan.budgetItems : []).filter((b) => b && b.id);
+
+export const expensesOf = (plan) => (Array.isArray(plan.expenses) ? plan.expenses : []);
+
+export const transfersOf = (plan) =>
+  (Array.isArray(plan.transfers) ? plan.transfers : []).filter((t) => t && t.from && t.to);
+
+export const hasBudgetItems = (plan) => budgetItemsOf(plan).length > 0;
+
+/** 一筆支出的狀態。認不得的一律當「已核銷」—— 寧可把餘額算少,不要算多 */
+export const expenseStatusOf = (e) =>
+  EXPENSE_STATUS_IDS.includes(e?.status) ? e.status : EXPENSE_STATUS_DEFAULT;
+
+/** 把一疊支出依狀態加總 */
+export function sumByStatus(rows) {
+  const out = Object.fromEntries(EXPENSE_STATUS_IDS.map((s) => [s, 0]));
+  (rows || []).forEach((e) => { out[expenseStatusOf(e)] += money0(e.amount); });
+  // 已經確定要出去的錢(請購中 + 已核銷)。預計不算 —— 那只是估算。
+  out.used = COMMITTED_STATUSES.reduce((n, s) => n + out[s], 0);
+  return out;
+}
+
+/**
+ * 這個細項被勻進來多少、勻出去多少。
+ * 勻支只在計畫內部搬錢,所以兩邊相加永遠是 0,核定總額不會被動到。
+ */
+export function transferFlow(plan, itemId) {
+  let inAmt = 0;
+  let outAmt = 0;
+  transfersOf(plan).forEach((t) => {
+    const a = Math.max(0, money0(t.amount));
+    if (t.to === itemId) inAmt += a;
+    if (t.from === itemId) outAmt += a;
+  });
+  return { in: inAmt, out: outAmt, net: inAmt - outAmt };
+}
+
+/** 未分類那一格的 id。有細項的計畫裡,沒掛細項的支出會落到這裡 */
+export const UNASSIGNED = "";
+export const UNASSIGNED_LABEL = "未分類";
+
+/**
+ * 每個概算細項的預算與花用情形。
+ *
+ *   可用預算 = 原核定 + 勻入 − 勻出      ← 原核定永遠保留,查得到核定函上的數字
+ *   可用餘額 = 可用預算 − 已核銷 − 請購中
+ *
+ * 有細項的計畫裡,沒掛到任何細項的支出(例如先記帳、後來才補細項的)
+ * 會另外收成一格「未分類」,不會憑空消失。
+ */
+export function itemSummaries(plan) {
+  const items = budgetItemsOf(plan);
+  const ids = new Set(items.map((b) => b.id));
+  const rows = items.map((b) => {
+    const base = Math.max(0, money0(b.amount));
+    const flow = transferFlow(plan, b.id);
+    const budget = base + flow.net;
+    const sums = sumByStatus(expensesOf(plan).filter((e) => e.item === b.id));
+    return {
+      id: b.id,
+      name: b.name || "(未命名)",
+      flexible: !!b.flexible,
+      base,
+      transferIn: flow.in,
+      transferOut: flow.out,
+      net: flow.net,
+      budget,
+      ...sums,
+      available: budget - sums.used,
+      over: sums.used > budget,
+      // 核定函常寫「得在原核定 ○% 內勻支」。規定各計畫不同,所以只提醒不擋。
+      overTransferCap: TRANSFER_WARN_PCT > 0 && base > 0
+        && flow.out > base * TRANSFER_WARN_PCT / 100,
+      unassigned: false
+    };
+  });
+
+  if (!rows.length) return rows;
+
+  // 沒掛細項的那些支出
+  const loose = expensesOf(plan).filter((e) => !ids.has(e.item));
+  if (loose.length) {
+    const sums = sumByStatus(loose);
+    // 核定總額還沒編進細項的那部分,就是未分類實際能用的額度
+    const spare = Math.max(0, budgetOf(plan) - items.reduce((n, b) => n + Math.max(0, money0(b.amount)), 0));
+    rows.push({
+      id: UNASSIGNED,
+      name: UNASSIGNED_LABEL,
+      flexible: false,
+      base: spare,
+      transferIn: 0, transferOut: 0, net: 0,
+      budget: spare,
+      ...sums,
+      available: spare - sums.used,
+      over: sums.used > spare,
+      overTransferCap: false,
+      unassigned: true
+    });
+  }
+  return rows;
+}
+
+/**
+ * 整個計畫的經費概況。
+ *
+ * 分母一律是核定總額,不是細項合計 —— 核定函寫多少才是真正的上限。
+ * 細項合計和核定對不起來時由 gap 講出來,不會偷偷用細項合計取代核定。
+ */
+export function budgetSummary(plan) {
+  const total = budgetOf(plan);
+  const items = budgetItemsOf(plan);
+  const itemsTotal = items.reduce((n, b) => n + Math.max(0, money0(b.amount)), 0);
+  const sums = sumByStatus(expensesOf(plan));
+  const available = total - sums.used;
+  return {
+    total,
+    hasItems: items.length > 0,
+    itemsTotal,
+    // 正數 = 還有沒編進細項的錢;負數 = 細項編超過核定了
+    gap: total - itemsTotal,
+    planned: sums.planned,
+    ordered: sums.ordered,
+    cleared: sums.cleared,
+    used: sums.used,
+    available,
+    // 連「預計」都花下去之後還剩多少。負數代表照目前的規劃會超支。
+    projected: available - sums.planned,
+    pct: total > 0 ? Math.round(sums.used / total * 100) : 0,
+    over: total > 0 && sums.used > total,
+    // 完全沒經費的計畫(沒填核定、也沒記任何帳)不必顯示經費區
+    active: total > 0 || expensesOf(plan).length > 0
+  };
+}
+
+/**
+ * 結算時該繳回多少。
+ * 只看「已核銷」—— 請購中的還沒結,算進來會把該繳的金額算少。
+ */
+export function settlementLeftover(plan) {
+  const s = budgetSummary(plan);
+  return Math.max(0, s.total - s.cleared);
+}
+
+/**
+ * 勻支擋不擋得過去。回空字串 = 可以,回字串 = 不行的理由。
+ *
+ * 兩邊都必須勾了「可勻支」,而且不能把已經花掉的錢勻走
+ * (勻出上限就是該細項的可用餘額)。
+ */
+export function transferProblem(plan, { from, to, amount } = {}) {
+  const rows = itemSummaries(plan);
+  const f = rows.find((r) => r.id === from && !r.unassigned);
+  const t = rows.find((r) => r.id === to && !r.unassigned);
+  const a = money0(amount);
+
+  if (!f) return "找不到要勻出的細項";
+  if (!t) return "找不到要勻入的細項";
+  if (f.id === t.id) return "勻出和勻入不能是同一個細項";
+  if (a <= 0) return "勻支金額要大於 0";
+  if (!f.flexible) return `「${f.name}」沒有勾「可勻支」,不能從這裡勻出去`;
+  if (!t.flexible) return `「${t.name}」沒有勾「可勻支」,不能勻進來`;
+  if (a > f.available) {
+    return f.available <= 0
+      ? `「${f.name}」已經沒有可以勻出的餘額了`
+      : `「${f.name}」最多只能勻出 ${groupDigits(f.available)} 元(已經花掉的不能勻走)`;
+  }
+  return "";
+}
+
+/** 一筆支出擋不擋得過去。回空字串 = 可以 */
+export function expenseProblem(plan, e = {}) {
+  if (!String(e.title || "").trim()) return "請填摘要,之後才看得出來這筆是什麼";
+  if (money0(e.amount) <= 0) return "金額要大於 0";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(e.date || ""))) return "請填日期";
+  if (e.item && !budgetItemsOf(plan).some((b) => b.id === e.item)) return "找不到這個概算細項";
+  return "";
+}
+
+/**
+ * 這個計畫的經費有沒有要提醒的事。手機提醒和卡片共用同一套判斷。
+ * 回傳陣列,沒事就是空的。
+ */
+export function budgetAlerts(plan, today = todayStr()) {
+  const s = budgetSummary(plan);
+  if (!s.active) return [];
+  const out = [];
+
+  if (s.over) {
+    out.push({ kind: "over", amount: s.used - s.total,
+      text: `已支出超過核定 ${groupDigits(s.used - s.total)} 元` });
+  } else if (s.projected < 0) {
+    out.push({ kind: "projected", amount: -s.projected,
+      text: `含預計支出會超過核定 ${groupDigits(-s.projected)} 元` });
+  }
+
+  itemSummaries(plan).filter((r) => r.over && !r.unassigned).forEach((r) => {
+    out.push({ kind: "item-over", item: r.name, amount: r.used - r.budget,
+      text: `「${r.name}」超出可用預算 ${groupDigits(r.used - r.budget)} 元` });
+  });
+
+  // 結算期限過了還有剩餘款沒處理 —— 剩餘款要繳回,拖著會被追
+  const due = settlementDueOf(plan);
+  const left = settlementLeftover(plan);
+  if (left > 0 && due && due < today && s.total > 0) {
+    out.push({ kind: "leftover", amount: left,
+      text: `結算期限已過,剩餘款 ${groupDigits(left)} 元尚未處理` });
+  }
+
+  return out;
 }
 
 /* ---------------- 行事曆記事 ---------------- */

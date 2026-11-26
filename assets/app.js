@@ -14,12 +14,13 @@ import {
   APP_VERSION, firebaseConfig, DEPARTMENTS, SETTLEMENT_GRACE_DAYS, STUCK_DAYS,
   UNIT_GROUPS, DEFAULT_UNIT, PENDING_UNIT,
   STAGES, STAGE_IDS, STEP_SUGGESTIONS, TEMPLATES,
-  ROLES, DEFAULT_ROLE, RECURRENCES, RECUR_LEAD_DAYS
+  ROLES, DEFAULT_ROLE, RECURRENCES, RECUR_LEAD_DAYS,
+  EXPENSE_STATUSES, EXPENSE_STATUS_IDS, BUDGET_ITEM_SUGGESTIONS
   // ?v= 由 ./bump.sh 一併更新,否則瀏覽器會沿用快取裡的舊設定檔
-} from "./config.js?v=59";
+} from "./config.js?v=60";
 
 // 主題色(頂欄品牌圖示 → 選色面板)。只影響 CSS 變數,不動任何資料。
-import { initAccentPicker, initThemeToggle } from "./theme.js?v=59";
+import { initAccentPicker, initThemeToggle } from "./theme.js?v=60";
 
 // 計畫 / 步驟 / 記事的判斷邏輯。和雲端發手機提醒的程式共用同一份 ——
 // 畫面說「明天到期」,通知就不能說別的。
@@ -29,12 +30,15 @@ import {
   progressOf, statusOf,
   looksIncoming, isIncoming, isWaiting, daysWaiting, documentsWaiting,
   sentAtOf, daysAway, isStuck, hasStuckDoc, documentsOut,
-  NOTE_SCOPES, noteScopeOf, canSeeNote as canSeeNoteFor
-} from "./core.js?v=59";
+  NOTE_SCOPES, noteScopeOf, canSeeNote as canSeeNoteFor,
+  budgetSummary, itemSummaries, budgetItemsOf, expensesOf, transfersOf,
+  hasBudgetItems, expenseStatusOf, settlementLeftover,
+  transferProblem, expenseProblem, budgetAlerts, UNASSIGNED_LABEL
+} from "./core.js?v=60";
 
 // 手機提醒:這裡只負責跟瀏覽器要權限、把裝置登記起來。
 // 真正在早上送出通知的是 GitHub Actions,見 tools/send-reminders.mjs。
-import { pushSupport, currentSubscription, enablePush, disablePush, endpointId } from "./push.js?v=59";
+import { pushSupport, currentSubscription, enablePush, disablePush, endpointId } from "./push.js?v=60";
 
 // 預覽模式:網址帶 ?demo=1 時跳過登入,直接用假資料把每一頁畫出來。
 // 任何寫入都會被擋下,只是給人看畫面用的 —— 改版時對照畫面、
@@ -585,6 +589,7 @@ const state = {
   loadError: "",     // 讀取失敗時顯示在總覽上,不要讓老師只看到空白
   tab: "mine",       // 登入後先看自己承辦的工作
   expanded: new Set(),          // 展開步驟的計畫 id
+  money: new Set(),             // 展開經費記帳的計畫 id(和步驟各自獨立收合)
   cal: { y: new Date().getFullYear(), m: new Date().getMonth(), picked: "" },
   filters: defaultFilters(),
   sort: "due",       // 排序是檢視方式,不算篩選條件,所以不放在 filters 裡
@@ -611,7 +616,8 @@ function saveView() {
       // 垃圾桶是臨時檢視,不記住 —— 免得下次打開只看到已刪除的計畫,以為資料不見了
       filters: { ...state.filters, trash: false },
       sort: state.sort,
-      expanded: [...state.expanded]
+      expanded: [...state.expanded],
+      money: [...state.money]
     }));
   } catch { /* 無痕模式或空間滿了都不影響主要功能 */ }
 }
@@ -629,6 +635,7 @@ function loadView() {
     state.filters = keep;
     if (SORTS.some((x) => x.id === saved.sort)) state.sort = saved.sort;
     if (Array.isArray(saved.expanded)) state.expanded = new Set(saved.expanded.slice(0, 200));
+    if (Array.isArray(saved.money)) state.money = new Set(saved.money.slice(0, 200));
   } catch { /* 壞掉的內容直接忽略,用預設值 */ }
 }
 
@@ -975,7 +982,8 @@ function fillOwnerFilter() {
 
 function buildDatalists() {
   $("#datalists").innerHTML = STAGES.map((st) =>
-    `<datalist id="sug-${st.id}">${optionsHtml(STEP_SUGGESTIONS[st.id] || [])}</datalist>`).join("");
+    `<datalist id="sug-${st.id}">${optionsHtml(STEP_SUGGESTIONS[st.id] || [])}</datalist>`).join("")
+    + `<datalist id="sug-budget">${optionsHtml(BUDGET_ITEM_SUGGESTIONS)}</datalist>`;
 }
 
 function initSelects() {
@@ -1239,6 +1247,232 @@ function meterHtml(plan) {
         <div class="meter-big">${pct}<small>%</small></div>
         <div class="meter-steps num">${total ? `${done} / ${total} 步驟` : "尚未建立步驟"}</div>
       </div>
+    </div>`;
+}
+
+/* ---------------- 經費記帳 ---------------- */
+
+const EXPENSE_LABEL = Object.fromEntries(EXPENSE_STATUSES.map((s) => [s.id, s.label]));
+
+/** 金額:負數要看得出來是負的,0 用破折號(一整排 0 很難掃) */
+const amt = (n) => (n === 0 ? "—" : money(n));
+
+/**
+ * 卡片上的經費條。
+ * 填滿的部分分兩段:已核銷是實心,請購中是斜線 ——
+ * 兩段都是已經出去的錢,但一個結了一個沒結,看得出來比較安心。
+ */
+function budgetBarHtml(plan) {
+  const s = budgetSummary(plan);
+  if (!s.active) return "";
+
+  // 沒填核定經費但已經在記帳:沒有分母可畫,就只報數字
+  if (!s.total) {
+    return `
+      <div class="money-bar no-total">
+        <span class="muted small">沒有填核定經費</span>
+        <span class="money-figs num">
+          <b>已支出 ${money(s.used)}</b>${s.planned ? `・預計再 ${money(s.planned)}` : ""}
+        </span>
+      </div>`;
+  }
+
+  const pctCleared = Math.min(100, Math.round(s.cleared / s.total * 100));
+  const pctOrdered = Math.min(100 - pctCleared, Math.round(s.ordered / s.total * 100));
+
+  return `
+    <div class="money-bar${s.over ? " is-over" : ""}">
+      <div class="money-track" role="img"
+           aria-label="核定 ${money(s.total)} 元,已核銷 ${money(s.cleared)} 元,請購中 ${money(s.ordered)} 元,可用 ${money(s.available)} 元">
+        <div class="money-cleared" style="width:${pctCleared}%"></div>
+        <div class="money-ordered" style="width:${pctOrdered}%"></div>
+      </div>
+      <div class="money-figs num">
+        <span>核定 <b>${money(s.total)}</b></span>
+        <span class="fig-cleared">已核銷 <b>${money(s.cleared)}</b></span>
+        ${s.ordered ? `<span class="fig-ordered">請購中 <b>${money(s.ordered)}</b></span>` : ""}
+        <span class="${s.available < 0 ? "fig-bad" : "fig-left"}">可用 <b>${money(s.available)}</b></span>
+        ${s.planned ? `<span class="muted">預計再 ${money(s.planned)}</span>` : ""}
+      </div>
+    </div>`;
+}
+
+/** 經費要提醒的事(超支、某個細項爆掉、剩餘款沒繳) */
+function budgetAlertHtml(plan) {
+  const alerts = budgetAlerts(plan);
+  if (!alerts.length) return "";
+  return `<div class="money-alerts">${alerts.map((a) => `
+    <span class="money-alert ${a.kind === "leftover" ? "warn" : "bad"}">
+      <span aria-hidden="true">${a.kind === "leftover" ? "↩" : "⚠"}</span>${esc(a.text)}
+    </span>`).join("")}</div>`;
+}
+
+/** 概算細項的預算對照表 */
+function budgetItemsTableHtml(plan, editable) {
+  const rows = itemSummaries(plan);
+  if (!rows.length) return "";
+
+  // 有沒有兩項以上勾了可勻支 —— 只有一項的話勻支無從勻起,按鈕就不要出現
+  const canMove = rows.filter((r) => r.flexible && !r.unassigned).length >= 2;
+
+  return `
+    <table class="money-table items">
+      <thead>
+        <tr>
+          <th>概算細項</th><th class="r">可用預算</th><th class="r">已核銷</th>
+          <th class="r">請購中</th><th class="r">可用餘額</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map((r) => `
+          <tr class="${r.over ? "row-over" : ""}">
+            <td>
+              ${esc(r.name)}
+              ${r.unassigned
+                ? `<span class="tag-mini" title="還沒掛到任何細項的支出。編輯計畫時把細項補上,或在這裡改掉每一筆的細項。">沒掛細項</span>`
+                : r.flexible ? "" : `<span class="tag-mini" title="核定函規定不得流用,系統不會讓這一項被勻走或勻進來">不可勻支</span>`}
+              ${r.overTransferCap
+                ? `<span class="tag-mini warn" title="累計勻出已超過原核定的兩成,很多核定函會限制這個比例,記得對一下規定">勻出偏多</span>`
+                : ""}
+            </td>
+            <td class="r num">
+              ${money(r.budget)}
+              ${r.net ? `<small class="money-adj ${r.net > 0 ? "up" : "down"}"
+                 title="原核定 ${money(r.base)} 元,勻入 ${money(r.transferIn)}、勻出 ${money(r.transferOut)}">${
+                   r.net > 0 ? "+" : "−"}${money(Math.abs(r.net))}</small>` : ""}
+            </td>
+            <td class="r num">${amt(r.cleared)}</td>
+            <td class="r num">${amt(r.ordered)}</td>
+            <td class="r num ${r.available < 0 ? "fig-bad" : ""}">
+              ${money(r.available)}
+              ${editable && r.over && r.flexible && canMove ? `
+                <button class="btn btn-sm btn-fix" data-act="transfer" data-id="${esc(plan.id)}"
+                        data-to="${esc(r.id)}" data-amount="${-r.available}"
+                        title="從其他可勻支的細項把這 ${money(-r.available)} 元補過來">補 ${money(-r.available)}</button>` : ""}
+            </td>
+          </tr>`).join("")}
+      </tbody>
+    </table>
+    ${editable && canMove ? `
+      <div class="money-tools">
+        <button class="btn btn-sm" data-act="transfer" data-id="${esc(plan.id)}"
+                title="把某個細項的錢搬去另一個細項用。原核定金額會保留,只另外記一筆勻支紀錄。">勻支</button>
+      </div>` : ""}`;
+}
+
+/** 支出流水帳 */
+function expenseTableHtml(plan, editable) {
+  const rows = expensesOf(plan);
+  const items = budgetItemsOf(plan);
+  const nameOf = (id) => items.find((b) => b.id === id)?.name
+    || (id ? `(已刪除的細項)` : (items.length ? UNASSIGNED_LABEL : ""));
+
+  if (!rows.length) {
+    return `<p class="muted small" style="margin:10px 0 0">還沒有記任何支出。按下面的「＋ 記一筆」開始。</p>`;
+  }
+
+  // 日期新的排前面。帶著原始索引,改狀態和刪除時才知道是陣列裡的哪一筆。
+  const sorted = rows.map((e, i) => ({ ...e, _i: i }))
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)));
+
+  return `
+    <table class="money-table ledger">
+      <thead>
+        <tr>
+          <th>日期</th>${items.length ? "<th>細項</th>" : ""}<th>摘要</th>
+          <th class="r">金額</th><th>狀態</th>${editable ? "<th></th>" : ""}
+        </tr>
+      </thead>
+      <tbody>
+        ${sorted.map((e) => {
+          const st = expenseStatusOf(e);
+          return `
+          <tr>
+            <td class="c-date num nowrap">${esc(e.date)}</td>
+            ${items.length ? `<td class="c-item">${esc(nameOf(e.item))}</td>` : ""}
+            <td class="c-title">
+              ${esc(e.title)}
+              ${e.note ? `<small class="muted block">${esc(e.note)}</small>` : ""}
+            </td>
+            <td class="c-amt r num">${money(Math.round(Number(e.amount) || 0))}</td>
+            <td class="c-st">
+              ${editable
+                ? `<select class="exp-status st-${st}" data-plan="${esc(plan.id)}" data-exp="${e._i}"
+                           aria-label="這筆支出的狀態">${
+                    EXPENSE_STATUSES.map((s) =>
+                      `<option value="${s.id}"${st === s.id ? " selected" : ""}>${esc(s.label)}</option>`).join("")}
+                   </select>`
+                : `<span class="exp-tag st-${st}">${esc(EXPENSE_LABEL[st])}</span>`}
+            </td>
+            ${editable ? `
+              <td class="c-tools nowrap">
+                <button class="icon-btn" data-act="exp-edit" data-id="${esc(plan.id)}" data-exp="${e._i}"
+                        title="修改這一筆" aria-label="修改這一筆支出">✎</button>
+                <button class="icon-btn icon-danger" data-act="exp-del" data-id="${esc(plan.id)}" data-exp="${e._i}"
+                        title="刪除這一筆" aria-label="刪除這一筆支出">✕</button>
+              </td>` : ""}
+          </tr>`;
+        }).join("")}
+      </tbody>
+    </table>`;
+}
+
+/** 勻支紀錄 */
+function transferLogHtml(plan, editable) {
+  const rows = transfersOf(plan);
+  if (!rows.length) return "";
+  const items = budgetItemsOf(plan);
+  const nameOf = (id) => items.find((b) => b.id === id)?.name || "(已刪除的細項)";
+
+  return `
+    <div class="flow-log">
+      <div class="stage-group-head">勻支紀錄<span class="muted small">・原核定金額不會被改掉,這裡記的是搬了多少</span></div>
+      <ol class="flow-list">
+        ${rows.map((t, i) => `
+          <li>
+            <span class="flow-date">${esc(t.date)}</span>
+            <span class="flow-move">${esc(nameOf(t.from))} <span aria-hidden="true">→</span> <b>${esc(nameOf(t.to))}</b></span>
+            <span class="num">${money(Math.round(Number(t.amount) || 0))} 元</span>
+            ${t.reason ? `<span class="muted">${esc(t.reason)}</span>` : ""}
+            ${editable ? `<button class="icon-btn icon-danger" data-act="tr-del"
+                            data-id="${esc(plan.id)}" data-tr="${i}"
+                            title="刪除這筆勻支" aria-label="刪除這筆勻支紀錄">✕</button>` : ""}
+          </li>`).join("")}
+      </ol>
+    </div>`;
+}
+
+/** 展開後的整段經費區 */
+function moneyHtml(plan, editable) {
+  const s = budgetSummary(plan);
+  const left = settlementLeftover(plan);
+
+  return `
+    <div class="money">
+      <div class="stage-group-head">
+        經費
+        ${s.hasItems && s.gap !== 0
+          ? `<span class="muted small">・細項合計 ${money(s.itemsTotal)} 元,${
+              s.gap > 0 ? `還有 ${money(s.gap)} 元沒編進細項` : `比核定多編了 ${money(-s.gap)} 元`}</span>`
+          : ""}
+      </div>
+
+      ${budgetItemsTableHtml(plan, editable)}
+      ${expenseTableHtml(plan, editable)}
+
+      <div class="money-tools">
+        ${editable ? `<button class="btn btn-sm btn-primary" data-act="exp-add" data-id="${esc(plan.id)}">＋ 記一筆</button>` : ""}
+        ${expensesOf(plan).length
+          ? `<button class="btn btn-sm" data-act="exp-csv" data-id="${esc(plan.id)}"
+                     title="下載成 CSV,可以直接用 Excel 開啟貼進經費支出結算表">匯出 CSV</button>`
+          : ""}
+        ${s.total && left > 0
+          ? `<span class="muted small">結算時剩餘款 ${money(left)} 元${
+              s.ordered ? `(還有 ${money(s.ordered)} 元請購中沒結)` : ""}</span>`
+          : ""}
+      </div>
+
+      ${transferLogHtml(plan, editable)}
     </div>`;
 }
 
@@ -1553,7 +1787,13 @@ function planCard(plan, { editable }) {
   const st = statusOf(plan);
   const meta = STATUS_META[st];
   const open = state.expanded.has(plan.id);
+  const openMoney = state.money.has(plan.id);
   const period = periodText(plan);
+
+  // 經費概況。沒經費的計畫(朝會、導護那種)整段不出現,不要徒增雜訊;
+  // 但承辦人自己一律看得到按鈕 —— 忘了填核定經費時還是要能開始記帳。
+  const money$ = budgetSummary(plan);
+  money$.active = money$.active || editable;
 
   // 在外文件一覽:哪一份文件送到哪裡去了
   const out = documentsOut(plan);
@@ -1702,12 +1942,21 @@ function planCard(plan, { editable }) {
       ${outRow}
       ${stageBarHtml(plan)}
       ${meterHtml(plan)}
+      ${budgetBarHtml(plan)}
+      ${budgetAlertHtml(plan)}
       ${plan.note ? `<p class="plan-note">${esc(plan.note)}</p>` : ""}
 
-      <button class="toggle-steps" data-act="toggle" data-id="${esc(plan.id)}">
-        ${open ? "▲ 收合明細" : `▼ 展開明細(${(plan.steps || []).length} 個步驟)`}
-      </button>
+      <div class="toggle-row">
+        <button class="toggle-steps" data-act="toggle" data-id="${esc(plan.id)}">
+          ${open ? "▲ 收合明細" : `▼ 展開明細(${(plan.steps || []).length} 個步驟)`}
+        </button>
+        ${money$.active ? `
+          <button class="toggle-steps" data-act="toggle-money" data-id="${esc(plan.id)}">
+            ${openMoney ? "▲ 收合經費" : `▼ 經費記帳(${expensesOf(plan).length} 筆)`}
+          </button>` : ""}
+      </div>
       ${open ? stepsHtml(plan, editable) + flowHtml(plan, editable) + handoverHtml(plan) : ""}
+      ${openMoney ? moneyHtml(plan, editable) : ""}
     </article>`;
 }
 
@@ -2291,6 +2540,36 @@ document.addEventListener("click", async (e) => {
     state.expanded.has(plan.id) ? state.expanded.delete(plan.id) : state.expanded.add(plan.id);
     saveView();
     renderPlanLists();
+  } else if (act === "toggle-money") {
+    state.money.has(plan.id) ? state.money.delete(plan.id) : state.money.add(plan.id);
+    saveView();
+    renderPlanLists();
+  } else if (act === "exp-add") {
+    openExpenseDialog(plan);
+  } else if (act === "exp-edit") {
+    openExpenseDialog(plan, Number(btn.dataset.exp));
+  } else if (act === "exp-del") {
+    const rows = expensesOf(plan);
+    const row = rows[Number(btn.dataset.exp)];
+    if (!row) return;
+    if (!confirm(`確定要刪除這筆支出嗎?\n${row.date}・${row.title}・${money(Math.round(Number(row.amount) || 0))} 元`)) return;
+    await patchPlan(plan.id, { expenses: rows.filter((_, i) => i !== Number(btn.dataset.exp)) }, "刪除");
+  } else if (act === "transfer") {
+    openTransferDialog(plan, {
+      to: btn.dataset.to || "",
+      amount: Math.max(0, Number(btn.dataset.amount) || 0)
+    });
+  } else if (act === "tr-del") {
+    const rows = transfersOf(plan);
+    const row = rows[Number(btn.dataset.tr)];
+    if (!row) return;
+    const items = budgetItemsOf(plan);
+    const nameOf = (id) => items.find((b) => b.id === id)?.name || "(已刪除的細項)";
+    if (!confirm(`確定要刪除這筆勻支嗎?\n${row.date}・${nameOf(row.from)} → ${nameOf(row.to)}・${
+      money(Math.round(Number(row.amount) || 0))} 元\n\n刪掉之後兩邊的可用預算會回到原本的樣子。`)) return;
+    await patchPlan(plan.id, { transfers: rows.filter((_, i) => i !== Number(btn.dataset.tr)) }, "刪除");
+  } else if (act === "exp-csv") {
+    exportExpensesCsv(plan);
   } else if (act === "edit") {
     openPlanDialog(plan);
   } else if (act === "copy") {
@@ -2337,6 +2616,25 @@ document.addEventListener("click", async (e) => {
 });
 
 // 直接在卡片上更新步驟狀態、單一文件位置,或整批文件的位置
+// 支出狀態:請購中 → 已核銷 是每天都會按的動作,所以直接做在表格上,
+// 不必為了改一個狀態開對話框。
+document.addEventListener("change", async (e) => {
+  const sel = e.target.closest(".exp-status");
+  if (!sel) return;
+  const plan = state.plans.find((p) => p.id === sel.dataset.plan);
+  if (!plan) return;
+
+  const i = Number(sel.dataset.exp);
+  const rows = expensesOf(plan).map((r) => ({ ...r }));
+  if (!rows[i]) return;
+  const 原本 = expenseStatusOf(rows[i]);
+  rows[i].status = EXPENSE_STATUS_IDS.includes(sel.value) ? sel.value : 原本;
+
+  if (!await patchPlan(plan.id, { expenses: rows }, "更新狀態")) {
+    sel.value = 原本;      // 存不進去就把選單轉回去,不要讓畫面和資料庫說不同的話
+  }
+});
+
 document.addEventListener("change", async (e) => {
   const sel = e.target.closest(".step-status, .step-loc, .bundle-loc");
   if (!sel) return;
@@ -2422,10 +2720,129 @@ let copySourceId = null;    // 複製時記住來源,存檔後把來源的重複
 let draftSteps = [];
 let draftTouched = false;      // 使用者有沒有手動改過步驟(決定換範本要不要先確認)
 let lastTemplateId = "";
+let draftItems = [];           // 概算細項的草稿
 
 // 用 elements.namedItem 取欄位:直接寫 form.title / form.name 會和
 // HTMLFormElement 自身的 title、name 屬性混淆。
 const pf = (name) => formPlan.elements.namedItem(name);
+
+/* ----- 概算細項編輯 ----- */
+
+// 細項的 id 要夠穩:支出和勻支紀錄都是靠 id 指回來的。
+// 改名字、調順序、刪掉別項都不能讓既有的帳掛空,所以 id 一旦發出去就不再變。
+const newItemId = () => `b${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+const blankItem = () => ({ id: newItemId(), name: "", amount: "", flexible: true });
+
+function renderBudgetEditor() {
+  $("#budget-editor").innerHTML = draftItems.map((b, i) => `
+    <div class="budget-edit" data-i="${i}">
+      <input value="${esc(b.name)}" data-k="name" list="sug-budget" maxlength="30"
+             placeholder="科目名稱,例:業務費" aria-label="細項名稱">
+      <input value="${b.amount === "" ? "" : esc(b.amount)}" data-k="amount" type="number"
+             min="0" step="1" placeholder="金額" aria-label="細項金額" class="num">
+      <label class="flex-doc" title="這一項的錢可以搬去別的細項用。
+核定函通常會寫哪些科目不得流用 —— 不能流用的就不要勾,
+系統既不會讓它被勻走,也不會讓別項勻進來。">
+        <input type="checkbox" data-k="flexible"${b.flexible ? " checked" : ""}>
+        <span>可勻支</span>
+      </label>
+      <div class="row-tools">
+        <button type="button" class="icon-btn" data-bmove="up" data-i="${i}"
+                title="上移" aria-label="上移這個細項"${i === 0 ? " disabled" : ""}>↑</button>
+        <button type="button" class="icon-btn" data-bmove="down" data-i="${i}"
+                title="下移" aria-label="下移這個細項"${i === draftItems.length - 1 ? " disabled" : ""}>↓</button>
+        <button type="button" class="icon-btn icon-danger" data-bdel="${i}"
+                title="刪除" aria-label="刪除這個細項">✕</button>
+      </div>
+    </div>`).join("")
+    || `<p class="muted small">還沒有細項。按「＋ 新增細項」開始,或把上面的勾勾取消改成只記總額。</p>`;
+
+  syncBudgetTotal();
+}
+
+/** 細項合計和核定總額對不對得起來 —— 對不起來要當場講,不要等存進去才發現 */
+function syncBudgetTotal() {
+  const box = $("#budget-total");
+  const sum = draftItems.reduce((n, b) => n + Math.max(0, Math.round(Number(b.amount) || 0)), 0);
+  const total = Math.max(0, Math.round(Number(pf("budget").value) || 0));
+
+  if (!draftItems.length) { show(box, false); return; }
+
+  const gap = total - sum;
+  box.className = "status-line " + (gap === 0 ? "status-ok" : gap > 0 ? "status-info" : "status-critical");
+  box.textContent = gap === 0
+    ? `細項合計 ${money(sum)} 元,和核定經費一致。`
+    : gap > 0
+      ? `細項合計 ${money(sum)} 元,核定 ${money(total)} 元 —— 還有 ${money(gap)} 元沒編進細項(可以留著,記帳時會算在「未分類」)。`
+      : `細項合計 ${money(sum)} 元,比核定的 ${money(total)} 元多了 ${money(-gap)} 元。`;
+  show(box, true);
+}
+
+function syncBudgetSplit() {
+  const on = $("#budget-split").checked;
+  show($("#budget-box"), on);
+  if (on && !draftItems.length) {
+    draftItems = [blankItem()];
+    renderBudgetEditor();
+    $('#budget-editor .budget-edit[data-i="0"] input[data-k="name"]')?.focus();
+  }
+}
+
+$("#budget-split").addEventListener("change", syncBudgetSplit);
+pf("budget").addEventListener("input", syncBudgetTotal);
+
+$("#btn-add-budget-item").addEventListener("click", () => {
+  draftItems.push(blankItem());
+  renderBudgetEditor();
+  $(`#budget-editor .budget-edit[data-i="${draftItems.length - 1}"] input[data-k="name"]`)?.focus();
+});
+
+$("#btn-fill-budget").addEventListener("click", () => {
+  const sum = draftItems.reduce((n, b) => n + Math.max(0, Math.round(Number(b.amount) || 0)), 0);
+  pf("budget").value = String(sum);
+  syncBudgetTotal();
+});
+
+$("#budget-editor").addEventListener("input", (e) => {
+  const row = e.target.closest(".budget-edit");
+  if (!row || !e.target.dataset.k) return;
+  draftItems[Number(row.dataset.i)][e.target.dataset.k] = e.target.value;
+  // 只更新合計那一行,不整個重畫 —— 重畫會把游標從輸入框彈掉
+  syncBudgetTotal();
+});
+
+$("#budget-editor").addEventListener("change", (e) => {
+  const row = e.target.closest(".budget-edit");
+  if (!row || e.target.dataset.k !== "flexible") return;
+  draftItems[Number(row.dataset.i)].flexible = e.target.checked;
+});
+
+$("#budget-editor").addEventListener("click", (e) => {
+  const del = e.target.closest("[data-bdel]");
+  const mv = e.target.closest("[data-bmove]");
+  if (!del && !mv) return;
+
+  if (del) {
+    const i = Number(del.dataset.bdel);
+    const item = draftItems[i];
+    // 已經有帳掛在這一項底下的話,刪掉會讓那些帳變成「未分類」—— 先講清楚
+    const plan = editingPlanId && state.plans.find((p) => p.id === editingPlanId);
+    const used = plan ? expensesOf(plan).filter((x) => x.item === item.id).length : 0;
+    const moved = plan ? transfersOf(plan).filter((t) => t.from === item.id || t.to === item.id).length : 0;
+    if ((used || moved) && !confirm(
+      `「${item.name || "這個細項"}」底下還有 ${used} 筆支出`
+      + (moved ? `、${moved} 筆勻支紀錄` : "")
+      + `。\n刪掉細項不會刪掉那些帳,它們會變成「未分類」。要刪嗎?`)) return;
+    draftItems.splice(i, 1);
+  } else {
+    const i = Number(mv.dataset.i);
+    const j = mv.dataset.bmove === "up" ? i - 1 : i + 1;
+    if (j < 0 || j >= draftItems.length) return;
+    [draftItems[i], draftItems[j]] = [draftItems[j], draftItems[i]];
+  }
+  renderBudgetEditor();
+});
 
 function renderStepEditor() {
   $("#steps-editor").innerHTML = draftSteps.map((s, i) => {
@@ -2706,6 +3123,18 @@ function openPlanDialog(plan, { copy = false } = {}) {
   pf("startDate").value = isCopy ? "" : (plan?.startDate || "");
   pf("endDate").value = isCopy ? "" : (plan?.endDate || deadlineOf(plan || {}) || "");
   pf("budget").value = isCopy ? "" : (plan?.budget || "");
+
+  // 複製時概算細項的「科目與可不可勻支」照舊帶過來,金額歸零 ——
+  // 去年編多少今年不一定一樣,但科目通常沿用,重打一次很煩。
+  draftItems = budgetItemsOf(plan || {}).map((b) => ({
+    id: isCopy ? newItemId() : b.id,          // 複製出來的是新計畫,id 不能和來源共用
+    name: b.name || "",
+    amount: isCopy ? "" : (b.amount ?? ""),
+    flexible: !!b.flexible
+  }));
+  $("#budget-split").checked = draftItems.length > 0;
+  show($("#budget-box"), draftItems.length > 0);
+  renderBudgetEditor();
   pf("recurring").value = plan?.recurring || "";   // 重複週期由新的一次接手
   pf("driveUrl").value = isCopy ? "" : (plan?.driveUrl || "");
   pf("note").value = plan?.note || "";      // 計畫依據之類的說明通常可以沿用
@@ -2768,6 +3197,19 @@ formPlan.addEventListener("submit", async (e) => {
   const startDate = pf("startDate").value || "";
   const endDate = pf("endDate").value || "";
 
+  // 概算細項:沒勾「分細項」就存空陣列(等於只記總額)。
+  // 名稱空白的那幾列當作沒填,直接丟掉 —— 按了新增卻沒打字很常見。
+  const budgetItems = $("#budget-split").checked
+    ? draftItems
+        .filter((b) => String(b.name || "").trim())
+        .map((b) => ({
+          id: b.id || newItemId(),
+          name: String(b.name).trim(),
+          amount: Math.max(0, Math.round(Number(b.amount) || 0)),
+          flexible: !!b.flexible
+        }))
+    : [];
+
   const payload = {
     title: pf("title").value.trim(),
     dept: pf("dept").value,
@@ -2777,6 +3219,7 @@ formPlan.addEventListener("submit", async (e) => {
     endDate,
     // 負數擋在這裡,安全規則也只收 0 以上
     budget: Math.max(0, Number(pf("budget").value) || 0),
+    budgetItems,
     recurring: RECURRENCES.some((r) => r.id === pf("recurring").value) ? pf("recurring").value : "",
     driveUrl: safeUrl(pf("driveUrl").value),
     note: pf("note").value.trim(),
@@ -2794,6 +3237,14 @@ formPlan.addEventListener("submit", async (e) => {
     show(err, true);
     return;
   }
+  // 同名細項在記帳的下拉選單裡分不出來是哪一個,擋在這裡
+  const dupName = budgetItems.map((b) => b.name)
+    .find((n, i, arr) => arr.indexOf(n) !== i);
+  if (dupName) {
+    err.textContent = `概算細項「${dupName}」出現兩次,請改成不同的名稱。`;
+    show(err, true);
+    return;
+  }
 
   if (demoBlocked()) return;
 
@@ -2804,6 +3255,9 @@ formPlan.addEventListener("submit", async (e) => {
       await addDoc(collection(db, "plans"), {
         ...payload,
         flow: [],
+        // 帳是新的一本 —— 複製計畫沿用科目,但不沿用去年的支出
+        expenses: [],
+        transfers: [],
         ownerUid: state.user.uid,     // 保留備查,權限判定看 ownerEmail
         ownerEmail: myEmail(),
         ownerName: state.member?.name || state.user.displayName || "",
@@ -2829,6 +3283,223 @@ formPlan.addEventListener("submit", async (e) => {
     show(err, true);
   }
 });
+
+/* ---------------- 經費記帳 ---------------- */
+
+const dlgExpense = $("#dlg-expense");
+const formExpense = $("#form-expense");
+const xf = (name) => formExpense.elements.namedItem(name);
+
+// 正在記哪一個計畫的第幾筆。index 為 -1 代表是新增的一筆。
+let expenseTarget = { planId: "", index: -1 };
+
+const newRowId = (p) => `${p}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+fillSelect($("#exp-status"), EXPENSE_STATUSES.map((s) => [s.id, s.label]));
+
+$("#exp-status").addEventListener("change", (e) => {
+  $("#exp-status-hint").textContent =
+    EXPENSE_STATUSES.find((s) => s.id === e.target.value)?.desc || "";
+});
+
+function openExpenseDialog(plan, index = -1) {
+  expenseTarget = { planId: plan.id, index };
+  const row = index >= 0 ? expensesOf(plan)[index] : null;
+
+  $("#dlg-expense-title").textContent = row ? "修改這一筆支出" : "記一筆支出";
+  $("#btn-exp-submit").textContent = row ? "存檔" : "記下來";
+  $("#exp-plan-name").textContent = plan.title;
+  show($("#exp-error"), false);
+  formExpense.reset();
+
+  const items = budgetItemsOf(plan);
+  show($("#exp-item-field"), items.length > 0);
+  if (items.length) {
+    const rows = itemSummaries(plan);
+    // 選單上直接寫出每一項還剩多少 —— 要選的時候才不用捲上去對照表格
+    fillSelectHtml(xf("item"),
+      `<option value="">${esc(UNASSIGNED_LABEL)}</option>` + items.map((b) => {
+        const r = rows.find((x) => x.id === b.id);
+        return `<option value="${esc(b.id)}">${esc(b.name)}(可用 ${money(r ? r.available : b.amount)})</option>`;
+      }).join(""));
+    $("#exp-item-hint").textContent = "選了細項才算得出哪一項快用完。不確定的話先留「未分類」,之後改得回來。";
+  }
+
+  xf("date").value = row?.date || todayStr();
+  xf("amount").value = row ? String(Math.round(Number(row.amount) || 0)) : "";
+  xf("title").value = row?.title || "";
+  xf("item").value = row?.item || "";
+  xf("status").value = row ? expenseStatusOf(row) : "ordered";   // 最常記的是剛簽出去的請購
+  xf("note").value = row?.note || "";
+  $("#exp-status-hint").textContent =
+    EXPENSE_STATUSES.find((s) => s.id === xf("status").value)?.desc || "";
+
+  dlgExpense.showModal();
+}
+
+$("#btn-exp-cancel").addEventListener("click", () => dlgExpense.close());
+
+formExpense.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const err = $("#exp-error");
+  show(err, false);
+
+  const plan = state.plans.find((p) => p.id === expenseTarget.planId);
+  if (!plan) return;
+
+  const rows = expensesOf(plan).map((r) => ({ ...r }));
+  const index = expenseTarget.index;
+  const row = {
+    id: (index >= 0 && rows[index]?.id) || newRowId("e"),
+    date: xf("date").value,
+    title: xf("title").value.trim(),
+    amount: Math.max(0, Math.round(Number(xf("amount").value) || 0)),
+    item: xf("item").value || "",
+    status: EXPENSE_STATUS_IDS.includes(xf("status").value) ? xf("status").value : "cleared",
+    note: xf("note").value.trim()
+  };
+
+  const problem = expenseProblem(plan, row);
+  if (problem) { err.textContent = problem; show(err, true); return; }
+
+  if (index >= 0) rows[index] = row; else rows.push(row);
+
+  // 會不會讓某個細項或整個計畫爆掉 —— 提醒一聲,但不擋。
+  // 核銷常常是先超出、後面再勻支或追加,擋下來只會逼人去改真實數字。
+  const 試算 = { ...plan, expenses: rows };
+  const 警告 = budgetAlerts(試算).filter((a) => a.kind !== "leftover");
+  if (警告.length && !confirm(`${警告.map((a) => a.text).join("\n")}\n\n還是要記下來嗎?`
+    + "\n(可以先記,再用「勻支」把其他細項的錢搬過來)")) return;
+
+  if (await patchPlan(plan.id, { expenses: rows }, index >= 0 ? "修改" : "記帳")) {
+    state.money.add(plan.id);     // 記完就把經費區留著打開,通常會連記好幾筆
+    saveView();
+    dlgExpense.close();
+  }
+});
+
+/* ----- 勻支 ----- */
+
+const dlgTransfer = $("#dlg-transfer");
+const formTransfer = $("#form-transfer");
+const tf = (name) => formTransfer.elements.namedItem(name);
+let transferPlanId = "";
+
+/** 只有勾了「可勻支」的細項才進得了勻支的選單 */
+function flexibleOptions(plan) {
+  return itemSummaries(plan).filter((r) => r.flexible && !r.unassigned);
+}
+
+function syncTransferHint() {
+  const plan = state.plans.find((p) => p.id === transferPlanId);
+  if (!plan) return;
+  const from = flexibleOptions(plan).find((r) => r.id === tf("from").value);
+  $("#tr-from-hint").textContent = from
+    ? `「${from.name}」目前可用餘額 ${money(from.available)} 元,最多只能勻出這麼多。`
+    : "";
+}
+
+function openTransferDialog(plan, { to = "", amount = 0 } = {}) {
+  transferPlanId = plan.id;
+  show($("#tr-error"), false);
+  formTransfer.reset();
+
+  const rows = flexibleOptions(plan);
+  const opts = rows.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join("");
+  fillSelectHtml($("#tr-from"), opts, { placeholder: "請選擇" });
+  fillSelectHtml($("#tr-to"), opts, { placeholder: "請選擇" });
+
+  tf("date").value = todayStr();
+  tf("to").value = to;
+  if (amount > 0) tf("amount").value = String(amount);
+  // 缺錢的那一項不能同時當來源,預設挑餘額最多的另一項
+  if (to) {
+    const 最多 = rows.filter((r) => r.id !== to).sort((a, b) => b.available - a.available)[0];
+    if (最多) tf("from").value = 最多.id;
+  }
+  syncTransferHint();
+  dlgTransfer.showModal();
+}
+
+$("#tr-from").addEventListener("change", syncTransferHint);
+$("#btn-tr-cancel").addEventListener("click", () => dlgTransfer.close());
+
+formTransfer.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const err = $("#tr-error");
+  show(err, false);
+
+  const plan = state.plans.find((p) => p.id === transferPlanId);
+  if (!plan) return;
+
+  const row = {
+    id: newRowId("t"),
+    date: tf("date").value,
+    from: tf("from").value,
+    to: tf("to").value,
+    amount: Math.max(0, Math.round(Number(tf("amount").value) || 0)),
+    reason: tf("reason").value.trim()
+  };
+
+  const problem = transferProblem(plan, row);
+  if (problem) { err.textContent = problem; show(err, true); return; }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(row.date)) {
+    err.textContent = "請填日期。";
+    show(err, true);
+    return;
+  }
+
+  if (await patchPlan(plan.id, { transfers: [...transfersOf(plan), row] }, "記下勻支")) {
+    dlgTransfer.close();
+  }
+});
+
+/* ----- 匯出 ----- */
+
+/** CSV 的一格。逗號、引號、換行都要包起來,不然 Excel 會把一欄拆成兩欄 */
+const csvCell = (v) => {
+  const s = String(v ?? "");
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+function exportExpensesCsv(plan) {
+  const items = budgetItemsOf(plan);
+  const nameOf = (id) => items.find((b) => b.id === id)?.name || (id ? "(已刪除的細項)" : UNASSIGNED_LABEL);
+  const s = budgetSummary(plan);
+
+  const lines = [
+    ["日期", "概算細項", "摘要", "金額", "狀態", "備註"],
+    ...expensesOf(plan)
+      .slice()
+      .sort((a, b) => String(a.date).localeCompare(String(b.date)))
+      .map((e) => [
+        e.date,
+        items.length ? nameOf(e.item) : "",
+        e.title,
+        Math.round(Number(e.amount) || 0),
+        EXPENSE_LABEL[expenseStatusOf(e)],
+        e.note || ""
+      ]),
+    // 合計放在空一行之後,上面那一塊才貼得乾淨
+    [],
+    ["核定經費", s.total],
+    ["已核銷", s.cleared],
+    ["請購中", s.ordered],
+    ["預計", s.planned],
+    ["可用餘額(核定−已核銷−請購中)", s.available]
+  ];
+
+  // BOM:沒有的話 Excel 會把中文讀成亂碼
+  const blob = new Blob(["﻿" + lines.map((r) => r.map(csvCell).join(",")).join("\r\n")],
+    { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${plan.year}學年度-${plan.title}-經費支出.csv`.replace(/[\\/:*?"<>|]/g, "_");
+  a.click();
+  URL.revokeObjectURL(url);
+  toast("已下載 CSV,可以直接用 Excel 開啟", "good");
+}
 
 /* ---------------- 成員管理 ---------------- */
 
@@ -2927,7 +3598,7 @@ formMember.addEventListener("submit", async (e) => {
 
 // 網址帶 ?demo=1 時直接灌假資料進畫面,不連 Firebase、不寫入任何東西。
 if (DEMO) {
-  const d = await import("./demo.js?v=59");
+  const d = await import("./demo.js?v=60");
   state.user = d.DEMO_USER;
   state.member = d.DEMO_MEMBER;
   state.plans = d.DEMO_PLANS;

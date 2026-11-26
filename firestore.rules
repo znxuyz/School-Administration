@@ -168,6 +168,12 @@ service cloud.firestore {
           && (!d.keys().hasAny(['handovers']) || (d.handovers is list && d.handovers.size() <= 50))
           && (!d.keys().hasAny(['location']) || d.location is string)
           && (!d.keys().hasAny(['budget']) || (d.budget is number && d.budget >= 0))
+          // 經費記帳。同樣沒辦法逐一檢查陣列內容(規則語言沒有迴圈),
+          // 只能限制筆數;每一筆的欄位由前端存檔前整理,算式在 assets/core.js。
+          // 筆數抓得比步驟寬 —— 一個計畫跑一整年,支出筆數本來就會比步驟多。
+          && (!d.keys().hasAny(['budgetItems']) || (d.budgetItems is list && d.budgetItems.size() <= 50))
+          && (!d.keys().hasAny(['expenses']) || (d.expenses is list && d.expenses.size() <= 500))
+          && (!d.keys().hasAny(['transfers']) || (d.transfers is list && d.transfers.size() <= 100))
           && (!d.keys().hasAny(['recurring']) || d.recurring in ['', 'half', 'year'])
           && (!d.keys().hasAny(['ownerName']) || (d.ownerName is string && d.ownerName.size() <= 50))
           && (!d.keys().hasAny(['updatedByName'])

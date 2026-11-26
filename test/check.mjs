@@ -325,6 +325,76 @@ console.log("\n【收文自動勾選】");
   await b.close();
 }
 
+/* ---------- 經費記帳 ---------- */
+
+console.log("\n【經費記帳】");
+for (const [名, opts] of [["淺色", { scheme: "light" }], ["深色", { scheme: "dark" }],
+                          ["手機", { scheme: "light", viewport: { width: 390, height: 900 } }]]) {
+  const { b, p, errs } = await open(opts);
+  await p.click('.tab[data-tab="mine"]');
+  await p.waitForTimeout(400);
+  const card = p.locator('#panel-mine .plan').filter({ hasText: "本土語文" }).first();
+
+  // 經費條上的四個數字要和 core.js 算的一致。
+  // 這是整個功能的重點 —— 數字錯了老師會照著錯的餘額花錢。
+  const 條 = await card.locator(".money-figs").first().innerText();
+  ok(`${名}:經費條報得出核定與可用`,
+    條.includes("128,000") && 條.includes("3,700"), 條.replace(/\n/g, " | "));
+
+  await card.locator('[data-act="toggle-money"]').click();
+  await p.waitForTimeout(400);
+
+  // 條子的兩段寬度加起來不能溢出軌道,也不能是 0 寬(width:NaN% 會整段消失)
+  const 幾何 = await card.locator(".money-bar").first().evaluate((el) => {
+    const t = el.querySelector(".money-track").getBoundingClientRect().width;
+    const c = el.querySelector(".money-cleared").getBoundingClientRect().width;
+    const o = el.querySelector(".money-ordered").getBoundingClientRect().width;
+    return { 軌: Math.round(t), 已核銷: Math.round(c), 請購中: Math.round(o) };
+  });
+  ok(`${名}:兩段填滿沒有溢出軌道`,
+    幾何.已核銷 > 0 && 幾何.請購中 > 0 && 幾何.已核銷 + 幾何.請購中 <= 幾何.軌 + 1,
+    JSON.stringify(幾何));
+
+  // 超支的那一列要看得出來不一樣,而且「補 N」只在有別項可勻時才出現
+  ok(`${名}:超支的細項有標出來`, (await card.locator(".money-table.items tr.row-over").count()) === 1);
+  ok(`${名}:超支的細項給得出一鍵勻支`,
+    (await card.locator(".btn-fix").innerText()).includes("400"));
+
+  // 不可勻支的那一項不能進勻支選單 —— 這是核定函的規定,漏掉就違規了
+  await card.locator(".btn-fix").click();
+  await p.waitForTimeout(350);
+  const 選項 = await p.locator("#tr-from option").allInnerTexts();
+  ok(`${名}:不可勻支的細項不出現在勻支選單`, !選項.some((t) => t.includes("鐘點費")), 選項.join("/"));
+  await p.click("#btn-tr-cancel");
+  await p.waitForTimeout(250);
+
+  // 表格在窄螢幕不能把卡片撐破 —— 手機上整頁橫向捲動最惱人
+  const 爆版 = await p.evaluate(() =>
+    document.documentElement.scrollWidth > window.innerWidth + 1);
+  ok(`${名}:沒有把版面撐到橫向捲動`, !爆版);
+
+  // 狀態的字和底色要看得清楚。三種狀態各有各的顏色,所以三種都要量 ——
+  // 只量第一列的話,換個狀態就漏掉了(「請購中」的橘色在白底上本來只有 2.46)。
+  const 對比值 = await card.evaluate((root) => {
+    const lin = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+    const L = (s) => { const m = s.match(/\d+(\.\d+)?/g).map(Number); return 0.2126 * lin(m[0]) + 0.7152 * lin(m[1]) + 0.0722 * lin(m[2]); };
+    const bg = L(getComputedStyle(document.body).backgroundColor);
+    const out = {};
+    root.querySelectorAll(".exp-status").forEach((el) => {
+      const 狀態 = [...el.classList].find((c) => c.startsWith("st-")) || "st-?";
+      const x = L(getComputedStyle(el).color);
+      const r = +((Math.max(x, bg) + 0.05) / (Math.min(x, bg) + 0.05)).toFixed(2);
+      if (out[狀態] === undefined || r < out[狀態]) out[狀態] = r;
+    });
+    return out;
+  });
+  const 最低 = Math.min(...Object.values(對比值));
+  ok(`${名}:三種支出狀態的字都看得清楚(≥3)`, 最低 >= 3, JSON.stringify(對比值));
+
+  ok(`${名}:主控台沒有錯誤`, errs.length === 0, errs.join(" | "));
+  await b.close();
+}
+
 /* ---------- 預覽模式不可以寫進資料庫 ---------- */
 
 console.log("\n【預覽模式】");

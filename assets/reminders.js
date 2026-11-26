@@ -6,7 +6,7 @@
 import {
   todayStr, addDays, daysBetween,
   settlementDueOf, deadlineOf, statusOf, earliestOverdue,
-  worstStuck, canSeeNote
+  worstStuck, canSeeNote, budgetAlerts
 } from "./core.js";
 
 // 期限在幾天內就開始提醒(含當天)
@@ -16,7 +16,15 @@ export const REMIND_LEAD_DAYS = 3;
 // 手機的通知列放不下太多字,列太多等於什麼都沒看到。
 export const REMIND_MAX_ITEMS = 4;
 
-const 急迫 = { overdue: 0, stuck: 1, due: 2, note: 3, end: 4 };
+const 急迫 = { overdue: 0, money: 1, stuck: 2, due: 3, note: 4, end: 5 };
+
+/**
+ * 通知裡只講「錢真的出事了」的那幾種:超支、某個細項爆掉、剩餘款沒繳回。
+ *
+ * 「含預計支出會超過核定」刻意不推 —— 那是照目前規劃的預估,
+ * 每天推一次會變成背景雜訊,它留在卡片上看就好。
+ */
+const 要推的錢 = ["over", "item-over", "leftover"];
 
 /**
  * 這個人今天該收到哪些提醒。
@@ -40,6 +48,16 @@ export function remindersFor({ member, plans = [], notes = [], today = todayStr(
   mine.forEach((plan) => {
     const st = statusOf(plan, today);
     if (st === "done") return;
+
+    // 經費要在逾期那個 return 之前判斷 —— 計畫逾期了,錢超支一樣要講。
+    // 一個計畫只講最嚴重的那一件,不然四格的通知會被同一個計畫的錢塞滿。
+    const 錢 = budgetAlerts(plan, today).filter((a) => 要推的錢.includes(a.kind))[0];
+    if (錢) {
+      items.push({
+        kind: "money", planId: plan.id, title: plan.title, date: today,
+        detail: 錢.text, money: 錢.kind, amount: 錢.amount
+      });
+    }
 
     if (st === "overdue") {
       const when = earliestOverdue(plan, today);
@@ -96,10 +114,13 @@ export function notificationFor(items, max = REMIND_MAX_ITEMS) {
 
   const 逾期 = items.filter((i) => i.kind === "overdue").length;
   const 卡關 = items.filter((i) => i.kind === "stuck").length;
+  const 超支 = items.filter((i) => i.kind === "money" && i.money !== "leftover").length;
 
   // 標題講「有幾件、最急的是哪一種」,內文才列名字。
   // 鎖定畫面上多半只看得到標題那一行。
-  const 重點 = 逾期 ? `${逾期} 件逾期` : 卡關 ? `${卡關} 件公文卡關` : "";
+  const 重點 = 逾期 ? `${逾期} 件逾期`
+    : 超支 ? `${超支} 件經費超支`
+    : 卡關 ? `${卡關} 件公文卡關` : "";
   const title = 重點
     ? `有 ${items.length} 件要注意・${重點}`
     : `今天有 ${items.length} 件要注意`;
